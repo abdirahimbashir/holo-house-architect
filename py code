@@ -1,0 +1,519 @@
+"""
+IRONHAND 3D HOUSE BUILDER
+MediaPipe Hands + OpenCV (pure wireframe renderer, no OpenGL needed)
+
+Gestures:
+    PINCH inside the 3D PARTS BOX ... pull out a new 3D house part and drag it
+    PINCH an existing part .......... move it around in 3D
+    RELEASE near build / anchor ..... snaps & places the part into your house
+    TWO HANDS ....................... orbit/rotate the build view
+
+Keys:
+    Z = undo last part   C = clear build   G = toggle glow   Q / ESC = quit
+"""
+import math
+import sys
+import time
+
+import cv2
+import numpy as np
+from scipy.spatial.transform import Rotation as Rot
+from scipy.spatial.transform import Slerp
+
+# ------------------------------------------------------------------ config
+BUILTIN_CAM_INDEX = 0
+WIDTH, HEIGHT = 1280, 720
+MODEL_COMPLEXITY = 1
+
+PINCH_GRAB = 0.30
+PINCH_RELEASE = 0.55
+SNAP_DIST = 95.0               # pixels in projected space for snapping
+
+CYAN = (255, 220, 40)          # BGR
+CYAN_DIM = (140, 110, 20)
+ORANGE = (0, 150, 255)
+GREEN = (80, 240, 120)
+WHITE = (255, 255, 255)
+
+HAND_CONN = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
+             (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15),
+             (15, 16), (13, 17), (17, 18), (18, 19), (19, 20), (0, 17)]
+TIPS = [8, 12, 16, 20]
+PIPS = [6, 10, 14, 18]
+
+
+# ------------------------------------------------------------ One Euro filter
+class OneEuro:
+    def __init__(self, min_cutoff=1.5, beta=0.02, d_cutoff=1.0):
+        self.min_cutoff, self.beta, self.d_cutoff = min_cutoff, beta, d_cutoff
+        self.x_prev = None
+        self.dx_prev = None
+        self.t_prev = None
+
+    @staticmethod
+    def _alpha(cutoff, dt):
+        tau = 1.0 / (2 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def __call__(self, x, t):
+        x = np.asarray(x, dtype=float)
+        if self.x_prev is None:
+            self.x_prev, self.dx_prev, self.t_prev = x, np.zeros_like(x), t
+            return x
+        dt = max(t - self.t_prev, 1e-3)
+        dx = (x - self.x_prev) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = a_d * dx + (1 - a_d) * self.dx_prev
+        cutoff = self.min_cutoff + self.beta * float(np.linalg.norm(dx_hat))
+        a = self._alpha(cutoff, dt)
+        x_hat = a * x + (1 - a) * self.x_prev
+        self.x_prev, self.dx_prev, self.t_prev = x_hat, dx_hat, t
+        return x_hat
+
+
+# ------------------------------------------------------------ 3D part meshes
+def box_lines(x0, x1, y0, y1, z0, z1):
+    a = [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1), (x0, y0, z0)]
+    b = [(x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1), (x0, y1, z0)]
+    lines = [np.array(a, float), np.array(b, float)]
+    for p, q in zip(a[:4], b[:4]):
+        lines.append(np.array([p, q], float))
+    return lines
+
+
+def make_part_meshes():
+    # Normalized around local origin (0, 0, 0), scaled by part `scale`
+    floor = box_lines(-0.65, 0.65, -0.06, 0.06, -0.65, 0.65)
+
+    wall = box_lines(-0.60, 0.60, -0.45, 0.45, -0.08, 0.08)
+
+    window_wall = box_lines(-0.60, 0.60, -0.45, 0.45, -0.08, 0.08) + [
+        np.array([(-0.22, -0.15, -0.09), (0.22, -0.15, -0.09),
+                  (0.22, 0.18, -0.09), (-0.22, 0.18, -0.09),
+                  (-0.22, -0.15, -0.09)], float),
+        np.array([(0.0, -0.15, -0.09), (0.0, 0.18, -0.09)], float),
+        np.array([(-0.22, 0.015, -0.09), (0.22, 0.015, -0.09)], float),
+    ]
+
+    door_wall = box_lines(-0.60, 0.60, -0.45, 0.45, -0.08, 0.08) + [
+        np.array([(-0.18, 0.45, -0.09), (-0.18, -0.05, -0.09),
+                  (0.18, -0.05, -0.09), (0.18, 0.45, -0.09)], float),
+    ]
+
+    # +Y is down in image space, so roof peak has negative Y
+    roof = [
+        np.array([(-0.68, 0.15, -0.65), (0.68, 0.15, -0.65),
+                  (0.0, -0.45, -0.65), (-0.68, 0.15, -0.65)], float),
+        np.array([(-0.68, 0.15, 0.65), (0.68, 0.15, 0.65),
+                  (0.0, -0.45, 0.65), (-0.68, 0.15, 0.65)], float),
+        np.array([(0.0, -0.45, -0.65), (0.0, -0.45, 0.65)], float),
+        np.array([(-0.68, 0.15, -0.65), (-0.68, 0.15, 0.65)], float),
+        np.array([(0.68, 0.15, -0.65), (0.68, 0.15, 0.65)], float),
+    ]
+
+    chimney = box_lines(-0.14, 0.14, -0.35, 0.35, -0.14, 0.14)
+
+    return {
+        "FLOOR": floor,
+        "WALL": wall,
+        "WINDOW": window_wall,
+        "DOOR": door_wall,
+        "ROOF": roof,
+        "CHIMNEY": chimney,
+    }
+
+
+PART_TYPES = ["FLOOR", "WALL", "WINDOW", "DOOR", "ROOF", "CHIMNEY"]
+
+
+class HousePart:
+    def __init__(self, kind, pos3d, scale=95.0, rot=None, snapped=False):
+        self.kind = kind
+        self.pos3d = np.array(pos3d, dtype=float)   # [x_px, y_px, z_depth]
+        self.scale = float(scale)
+        self.rot = rot if rot is not None else Rot.identity()
+        self.snapped = snapped
+
+
+# ------------------------------------------------------------ 3D projection
+def project_point(pt3d, origin2d, view_rot, focal=650.0):
+    # pt3d is offset relative to build center or camera
+    p = view_rot.apply(pt3d)
+    z = max(p[2] + focal, 80.0)
+    factor = focal / z
+    sx = origin2d[0] + p[0] * factor
+    sy = origin2d[1] + p[1] * factor
+    return np.array([sx, sy]), p[2]
+
+
+def draw_part_3d(layer, part, meshes, build_center, view_rot, color, highlight=False):
+    lines = meshes[part.kind]
+    thick = 3 if highlight else 2
+    dim = tuple(int(c * 0.45) for c in color)
+
+    for poly in lines:
+        world_pts = part.rot.apply(poly * part.scale) + part.pos3d
+        proj_2d = []
+        depths = []
+        for wp in world_pts:
+            xy, d = project_point(wp, build_center, view_rot)
+            proj_2d.append(xy)
+            depths.append(d)
+        proj_2d = np.clip(np.array(proj_2d), -10000, 10000).astype(np.int32)
+
+        for i in range(len(proj_2d) - 1):
+            seg_depth = 0.5 * (depths[i] + depths[i + 1])
+            seg_col = color if (highlight or seg_depth < part.pos3d[2] + 5.0) else dim
+            seg_thick = thick if (highlight or seg_depth < part.pos3d[2] + 5.0) else 1
+            cv2.line(layer, tuple(proj_2d[i]), tuple(proj_2d[i + 1]),
+                     seg_col, seg_thick, cv2.LINE_AA)
+
+    label_xy, _ = project_point(part.pos3d + np.array([0.0, -part.scale * 0.55, 0.0]),
+                                build_center, view_rot)
+    lx, ly = int(label_xy[0]), int(label_xy[1])
+    if 0 <= lx < layer.shape[1] and 0 <= ly < layer.shape[0]:
+        tag = f"{part.kind}{'*' if part.snapped else ''}"
+        cv2.putText(layer, tag, (lx - 24, ly), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42, GREEN if part.snapped else color, 1, cv2.LINE_AA)
+
+
+def draw_parts_box(layer, box_rect, selected_idx):
+    x0, y0, x1, y1 = box_rect
+    cv2.rectangle(layer, (x0, y0), (x1, y1), CYAN_DIM, 1, cv2.LINE_AA)
+    cv2.putText(layer, "3D PARTS BOX (PINCH TO GRAB)", (x0 + 10, y0 + 22),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, CYAN, 1, cv2.LINE_AA)
+
+    slot_h = (y1 - y0 - 34) / len(PART_TYPES)
+    for idx, kind in enumerate(PART_TYPES):
+        sy0 = int(y0 + 34 + idx * slot_h)
+        sy1 = int(y0 + 34 + (idx + 1) * slot_h - 4)
+        col = ORANGE if idx == selected_idx else CYAN_DIM
+        txt_col = WHITE if idx == selected_idx else CYAN
+        cv2.rectangle(layer, (x0 + 8, sy0), (x1 - 8, sy1), col, 1, cv2.LINE_AA)
+        cv2.putText(layer, f"+ {kind}", (x0 + 18, (sy0 + sy1) // 2 + 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, txt_col, 1, cv2.LINE_AA)
+
+
+def hit_test_box(pt2d, box_rect):
+    x0, y0, x1, y1 = box_rect
+    px, py = pt2d[0], pt2d[1]
+    if not (x0 <= px <= x1 and y0 + 34 <= py <= y1):
+        return None
+    slot_h = (y1 - y0 - 34) / len(PART_TYPES)
+    idx = int((py - (y0 + 34)) // slot_h)
+    return PART_TYPES[idx] if 0 <= idx < len(PART_TYPES) else None
+
+
+# ------------------------------------------------------------ hand & camera
+def extract_hand(lm, wl, w, h):
+    pts = np.array([[p.x * w, p.y * h] for p in lm.landmark])
+    wp = np.array([[p.x, p.y, p.z] for p in wl.landmark])
+
+    palm = pts[[0, 5, 9, 13, 17]].mean(0)
+    size = float(np.linalg.norm(pts[9] - pts[0]))
+    # Approximate depth z from hand size (larger palm = closer to camera = negative z offset)
+    z_depth = float(np.clip((130.0 - max(size, 25.0)) * 2.2, -220.0, 220.0))
+
+    ratio = np.linalg.norm(wp[4] - wp[8]) / (np.linalg.norm(wp[9] - wp[0]) + 1e-6)
+    ext = sum(np.linalg.norm(wp[t] - wp[0]) > np.linalg.norm(wp[p] - wp[0])
+              for t, p in zip(TIPS, PIPS))
+
+    ex = wp[5] - wp[17]
+    ex /= np.linalg.norm(ex) + 1e-6
+    ey = wp[9] - wp[0]
+    ey -= ex * np.dot(ex, ey)
+    ey /= np.linalg.norm(ey) + 1e-6
+    c0, c1 = ex, -ey
+    c2 = np.cross(c0, c1)
+    m = np.stack([c0, c1, c2], 1)
+    if np.linalg.det(m) < 0:
+        m[:, 2] = -m[:, 2]
+    rot = Rot.from_matrix(m)
+
+    pinch_pt = (pts[4] + pts[8]) / 2
+    return {
+        "pts": pts,
+        "palm": palm,
+        "pos3d": np.array([pinch_pt[0], pinch_pt[1], z_depth], dtype=float),
+        "size": size,
+        "pinch_pt": pinch_pt,
+        "ratio": float(ratio),
+        "open": ext >= 3,
+        "rot": rot,
+        "pinch": False,
+    }
+
+
+def draw_hand(layer, hd):
+    pts = hd["pts"].astype(int)
+    for a, b in HAND_CONN:
+        cv2.line(layer, tuple(pts[a]), tuple(pts[b]), CYAN_DIM, 1, cv2.LINE_AA)
+    for i in [4, 8, 12, 16, 20]:
+        cv2.circle(layer, tuple(pts[i]), 4, CYAN, -1, cv2.LINE_AA)
+    if hd["pinch"] or hd["ratio"] < PINCH_RELEASE:
+        col = ORANGE if hd["pinch"] else CYAN
+        cv2.line(layer, tuple(pts[4]), tuple(pts[8]), col, 2, cv2.LINE_AA)
+        p = tuple(hd["pinch_pt"].astype(int))
+        cv2.circle(layer, p, 11, col, 2, cv2.LINE_AA)
+
+
+def compose(frame, layer, glow=True):
+    base = cv2.convertScaleAbs(frame, alpha=0.7)
+    base[::4] = (base[::4] * 0.85).astype(np.uint8)
+    if glow:
+        h, w = layer.shape[:2]
+        small = cv2.resize(layer, (max(w // 4, 1), max(h // 4, 1)))
+        small = cv2.GaussianBlur(small, (0, 0), 4)
+        g = cv2.convertScaleAbs(cv2.resize(small, (w, h)), alpha=2.0)
+        base = cv2.add(base, g)
+    return cv2.add(base, layer)
+
+
+def _warm_read(cap, tries=20):
+    for _ in range(tries):
+        ok, frame = cap.read()
+        if ok and frame is not None and frame.size > 0:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def open_camera():
+    indexes = [BUILTIN_CAM_INDEX] + [i for i in range(4) if i != BUILTIN_CAM_INDEX]
+    backends = (
+        ("DSHOW", getattr(cv2, "CAP_DSHOW", cv2.CAP_ANY)),
+        ("MSMF", getattr(cv2, "CAP_MSMF", cv2.CAP_ANY)),
+        ("ANY", cv2.CAP_ANY),
+    )
+    for idx in indexes:
+        for name, backend in backends:
+            cap = cv2.VideoCapture(idx, backend)
+            if not cap.isOpened() or not _warm_read(cap):
+                cap.release()
+                continue
+            print(f"Camera opened: index={idx}, backend={name}")
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
+            if _warm_read(cap, 8):
+                return cap
+            cap.release()
+            cap = cv2.VideoCapture(idx, backend)
+            if _warm_read(cap):
+                return cap
+            cap.release()
+    return None
+
+
+# ------------------------------------------------------------ build & snap logic
+def find_nearest_part(pt2d, parts, build_center, view_rot, max_dist=75.0):
+    best_part = None
+    best_d = max_dist
+    for part in parts:
+        xy, _ = project_point(part.pos3d, build_center, view_rot)
+        d = float(np.linalg.norm(xy - pt2d))
+        if d < best_d:
+            best_d = d
+            best_part = part
+    return best_part
+
+
+def snap_part_to_assembly(active_part, parts, build_center, view_rot):
+    # Snap onto nearby parts vertically (roof/chimney on wall, wall on floor) or side-by-side
+    active_xy, _ = project_point(active_part.pos3d, build_center, view_rot)
+    for target in parts:
+        if target is active_part:
+            continue
+        txy, _ = project_point(target.pos3d, build_center, view_rot)
+        if np.linalg.norm(txy - active_xy) <= SNAP_DIST * 1.4:
+            if active_part.kind in ("ROOF", "CHIMNEY") and target.kind in ("WALL", "WINDOW", "DOOR"):
+                active_part.pos3d = target.pos3d + np.array([0.0, -target.scale * 0.85, 0.0])
+                active_part.rot = target.rot
+                active_part.snapped = True
+                return
+            if active_part.kind in ("WALL", "WINDOW", "DOOR") and target.kind == "FLOOR":
+                active_part.pos3d = target.pos3d + np.array([0.0, -target.scale * 0.45, 0.0])
+                active_part.rot = target.rot
+                active_part.snapped = True
+                return
+            if active_part.kind == target.kind:
+                dx = target.scale * 1.15 if active_xy[0] >= txy[0] else -target.scale * 1.15
+                active_part.pos3d = target.pos3d + np.array([dx, 0.0, 0.0])
+                active_part.rot = target.rot
+                active_part.snapped = True
+                return
+    active_part.snapped = False
+
+
+def main():
+    import mediapipe as mp
+
+    cap = open_camera()
+    if cap is None:
+        print("Camera not available. Check Windows Camera privacy & Device Manager status.")
+        sys.exit(1)
+
+    hands_model = mp.solutions.hands.Hands(
+        static_image_mode=False, max_num_hands=2,
+        model_complexity=MODEL_COMPLEXITY,
+        min_detection_confidence=0.6, min_tracking_confidence=0.6)
+
+    meshes = make_part_meshes()
+    parts = []
+    held_part = None
+    grab_offset3d = np.zeros(3)
+    view_rot = Rot.from_euler("xy", [0.18, -0.25])
+    prev_two_angle = None
+    prev_two_mid = None
+
+    filters, pinch_state = {}, {}
+    prev_n = 0
+    prev_t = time.time()
+    fps = 30.0
+    glow = True
+
+    while True:
+        ok, frame = cap.read()
+        if not ok or frame is None or frame.size == 0:
+            print("Camera frame failed")
+            break
+        frame = cv2.flip(frame, 1)
+        h, w = frame.shape[:2]
+        build_center = np.array([w * 0.58, h * 0.56], dtype=float)
+        box_rect = (30, 110, 265, min(h - 80, 440))
+
+        t = time.time()
+        raw_dt = max(t - prev_t, 1e-3)
+        dt = min(raw_dt, 0.05)
+        prev_t = t
+        fps = 0.9 * fps + 0.1 * (1.0 / raw_dt)
+
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        rgb.flags.writeable = False
+        res = hands_model.process(rgb)
+
+        raw = []
+        if res.multi_hand_landmarks and res.multi_hand_world_landmarks:
+            for lm, wl in zip(res.multi_hand_landmarks, res.multi_hand_world_landmarks):
+                raw.append(extract_hand(lm, wl, w, h))
+            raw.sort(key=lambda d: d["palm"][0])
+
+        if len(raw) != prev_n:
+            filters.clear()
+            pinch_state.clear()
+            prev_n = len(raw)
+
+        hands = []
+        for slot, hd in enumerate(raw):
+            f = filters.setdefault(slot, {
+                "palm": OneEuro(1.5, 0.03),
+                "pos3d": OneEuro(1.8, 0.04),
+                "pp": OneEuro(2.0, 0.05),
+            })
+            hd["palm"] = f["palm"](hd["palm"], t)
+            hd["pos3d"] = f["pos3d"](hd["pos3d"], t)
+            hd["pinch_pt"] = f["pp"](hd["pinch_pt"], t)
+            was = pinch_state.get(slot, False)
+            hd["pinch"] = hd["ratio"] < (PINCH_RELEASE if was else PINCH_GRAB)
+            pinch_state[slot] = hd["pinch"]
+            hands.append(hd)
+
+        selected_box_idx = None
+        if hands:
+            hover_kind = hit_test_box(hands[0]["pinch_pt"], box_rect)
+            if hover_kind is not None:
+                selected_box_idx = PART_TYPES.index(hover_kind)
+
+        # Two-hand orbit rotation of the 3D house assembly
+        if len(hands) >= 2 and held_part is None:
+            a, b = hands[0]["palm"], hands[1]["palm"]
+            mid = (a + b) * 0.5
+            ang = math.atan2(b[1] - a[1], b[0] - a[0])
+            if prev_two_angle is not None and prev_two_mid is not None:
+                d_roll = ang - prev_two_angle
+                d_yaw = (mid[0] - prev_two_mid[0]) * 0.006
+                d_pitch = (mid[1] - prev_two_mid[1]) * 0.006
+                delta_rot = Rot.from_euler("yxz", [d_yaw, d_pitch, d_roll])
+                view_rot = delta_rot * view_rot
+            prev_two_angle = ang
+            prev_two_mid = mid
+        else:
+            prev_two_angle = None
+            prev_two_mid = None
+
+        # Single-hand grab from box or existing part + move in 3D + snap on release
+        if len(hands) >= 1:
+            hd = hands[0]
+            hand_world_pt = hd["pos3d"] - np.array([build_center[0], build_center[1], 0.0])
+
+            if held_part is None and hd["pinch"]:
+                box_kind = hit_test_box(hd["pinch_pt"], box_rect)
+                if box_kind is not None:
+                    new_part = HousePart(box_kind, hand_world_pt.copy(), scale=95.0, rot=Rot.identity())
+                    parts.append(new_part)
+                    held_part = new_part
+                    grab_offset3d = np.zeros(3)
+                else:
+                    hit = find_nearest_part(hd["pinch_pt"], parts, build_center, view_rot)
+                    if hit is not None:
+                        held_part = hit
+                        held_part.snapped = False
+                        grab_offset3d = held_part.pos3d - hand_world_pt
+
+            elif held_part is not None:
+                if hd["pinch"]:
+                    held_part.pos3d = hand_world_pt + grab_offset3d
+                else:
+                    snap_part_to_assembly(held_part, parts, build_center, view_rot)
+                    held_part = None
+        elif held_part is not None:
+            snap_part_to_assembly(held_part, parts, build_center, view_rot)
+            held_part = None
+
+        layer = np.zeros_like(frame)
+        draw_parts_box(layer, box_rect, selected_box_idx)
+
+        # Draw 3D parts sorted back-to-front by transformed depth
+        ordered = sorted(
+            parts,
+            key=lambda p: project_point(p.pos3d, build_center, view_rot)[1],
+            reverse=True,
+        )
+        for p in ordered:
+            is_held = (p is held_part)
+            col = ORANGE if is_held else (GREEN if p.snapped else CYAN)
+            draw_part_3d(layer, p, meshes, build_center, view_rot, col, highlight=is_held)
+
+        for hd in hands:
+            draw_hand(layer, hd)
+
+        cv2.putText(layer, "IRONHAND // 3D HOUSE BUILDER", (30, 48),
+                    cv2.FONT_HERSHEY_DUPLEX, 0.72, CYAN, 1, cv2.LINE_AA)
+        cv2.putText(layer, f"PARTS {len(parts)}   HELD {held_part.kind if held_part else 'NONE'}   "
+                           f"HANDS {len(hands)}   FPS {fps:.0f}", (30, 78),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, CYAN, 1, cv2.LINE_AA)
+        cv2.putText(layer, "Pinch box -> grab 3D part | Release near part -> snap | "
+                           "Z undo  C clear  G glow  Q quit",
+                    (30, h - 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, CYAN_DIM, 1, cv2.LINE_AA)
+
+        cv2.imshow("IronHand 3D Builder", compose(frame, layer, glow))
+
+        key = cv2.waitKey(1) & 0xFF
+        if key in (ord("q"), 27):
+            break
+        elif key == ord("z") and parts:
+            removed = parts.pop()
+            if removed is held_part:
+                held_part = None
+        elif key == ord("c"):
+            parts.clear()
+            held_part = None
+        elif key == ord("g"):
+            glow = not glow
+
+    hands_model.close()
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
